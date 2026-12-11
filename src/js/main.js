@@ -1,85 +1,69 @@
-/* Petal - main.js
-   One file for every page. All data stays in the browser (no backend).
-   - localStorage   -> accounts and posts (kept until deleted)
-   - sessionStorage -> who is logged in (cleared when the tab closes) */
-
-// ---------- 1. Helpers ----------
 const $ = (id) => document.getElementById(id);
-const read = (key) => JSON.parse(localStorage.getItem(key)) || [];
-const write = (key, data) => localStorage.setItem(key, JSON.stringify(data));
-const user = sessionStorage.getItem("petal_user");   // null if logged out
+const token = sessionStorage.getItem("petal_token");
 const page = document.body.dataset.page;
 
 function message(text) {
   $("message").textContent = text;
 }
 
-// Turns <script> into harmless text, so nobody can inject code through a post
 function esc(text) {
   const div = document.createElement("div");
   div.textContent = text;
   return div.innerHTML;
 }
 
-// Passwords are saved as a SHA-256 hash, never as typed
-async function hash(text) {
-  const bytes = new TextEncoder().encode(text);
-  const buffer = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function api(path, method = "GET", body = null) {
+  const options = { method: method, headers: { "Content-Type": "application/json" } };
+  if (token) options.headers["Authorization"] = "Bearer " + token;
+  if (body) options.body = JSON.stringify(body);
+
+  const response = await fetch(path, options);
+  const data = await response.json();
+
+  if (response.status === 401 && token) {
+    sessionStorage.removeItem("petal_token");
+    location.href = "login.html";
+  }
+  return { ok: response.ok, data: data };
 }
 
-// ---------- 2. Page guard ----------
-if (document.body.dataset.private && !user) location.href = "login.html";
-if (document.body.dataset.guest && user) location.href = "feed.html";
+if (document.body.dataset.private && !token) location.href = "login.html";
+if (document.body.dataset.guest && token) location.href = "feed.html";
 
-// ---------- 3. Log out (button in the nav of private pages) ----------
 if ($("logoutBtn")) {
   $("logoutBtn").addEventListener("click", () => {
-    sessionStorage.removeItem("petal_user");
+    sessionStorage.removeItem("petal_token");
     location.href = "login.html";
   });
 }
 
-// ---------- 4. Sign up ----------
 if ($("signupForm")) {
   $("signupForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const name = $("name").value.trim();
-    const username = $("username").value.trim().toLowerCase();
-    const password = $("password").value;
-    const users = read("petal_users");
+    const result = await api("/signup", "POST", {
+      name: $("name").value,
+      username: $("username").value,
+      password: $("password").value,
+    });
 
-    if (users.some((u) => u.username === username)) {
-      return message("That username is taken. Try another one.");
-    }
-
-    users.push({ username, name, bio: "", passHash: await hash(password) });
-    write("petal_users", users);
-    sessionStorage.setItem("petal_user", username);
+    if (!result.ok) return message(result.data.detail);
+    sessionStorage.setItem("petal_token", result.data.token);
     location.href = "feed.html";
   });
 }
 
-// ---------- 5. Log in ----------
 if ($("loginForm")) {
   $("loginForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const username = $("username").value.trim().toLowerCase();
-    const passHash = await hash($("password").value);
-    const found = read("petal_users").find((u) => u.username === username && u.passHash === passHash);
+    const result = await api("/login", "POST", {
+      username: $("username").value,
+      password: $("password").value,
+    });
 
-    if (!found) return message("Wrong username or password.");
-    sessionStorage.setItem("petal_user", username);
+    if (!result.ok) return message(result.data.detail);
+    sessionStorage.setItem("petal_token", result.data.token);
     location.href = "feed.html";
   });
-}
-
-// ---------- 6. Feed ----------
-// Posts have an "expires" time. Expired posts are removed every time we load them.
-function getPosts() {
-  const alive = read("petal_posts").filter((p) => !p.expires || p.expires > Date.now());
-  write("petal_posts", alive);
-  return alive;
 }
 
 function timeLeft(post) {
@@ -88,125 +72,108 @@ function timeLeft(post) {
   return minutes >= 60 ? "fades in " + Math.ceil(minutes / 60) + " h" : "fades in " + minutes + " min";
 }
 
-function showFeed() {
-  const posts = getPosts().reverse();            // newest first
-  const users = read("petal_users");
+async function showFeed(me) {
+  const result = await api("/posts");
+  const posts = result.data;
   $("feed").innerHTML = posts.length ? "" : "<div class='card'>No petals yet. Plant the first one above.</div>";
 
   posts.forEach((p) => {
-    const author = users.find((u) => u.username === p.author) || { name: p.author };
-    const liked = p.likes.includes(user);
+    const canDelete = p.author === me.username || me.role === "admin";
     $("feed").innerHTML += `
       <article class="card">
         <div class="post-head">
-          <div class="avatar">${esc(author.name[0].toUpperCase())}</div>
+          <div class="avatar">${esc(p.name[0].toUpperCase())}</div>
           <div>
-            <strong>${esc(author.name)}</strong> <span class="small">@${esc(p.author)}</span><br>
+            <strong>${esc(p.name)}</strong> <span class="small">@${esc(p.author)}</span><br>
             <span class="small">${timeLeft(p)}</span>
           </div>
         </div>
         <p>${esc(p.text)}</p>
-        <button class="btn btn-light" data-id="${p.id}" data-action="like">${liked ? "&#128151;" : "&#129293;"} ${p.likes.length}</button>
-        ${p.author === user ? `<button class="btn btn-light" data-id="${p.id}" data-action="delete">Delete</button>` : ""}
+        <button class="btn btn-light" data-id="${p.id}" data-action="like">${p.liked ? "&#128151;" : "&#129293;"} ${p.likes}</button>
+        ${canDelete ? `<button class="btn btn-light" data-id="${p.id}" data-action="delete">Delete</button>` : ""}
       </article>`;
   });
 }
 
-if (page === "feed" && user) {
-  showFeed();
+async function startFeed() {
+  const me = (await api("/me")).data;
+  showFeed(me);
 
-  // Coming from Explore? Start the post with the chosen prompt.
   const prompt = new URLSearchParams(location.search).get("prompt");
   if (prompt) $("postText").value = prompt + " ";
 
-  $("postForm").addEventListener("submit", (e) => {
+  $("postForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const hours = Number($("postLife").value);   // 0 means "never fades"
-    const posts = getPosts();
-    posts.push({
-      id: Date.now(),
-      author: user,
-      text: $("postText").value.trim(),
-      likes: [],
-      expires: hours ? Date.now() + hours * 3600000 : null,
+    const result = await api("/posts", "POST", {
+      text: $("postText").value,
+      hours: Number($("postLife").value),
     });
-    write("petal_posts", posts);
+
+    if (!result.ok) return alert(result.data.detail);
     $("postText").value = "";
-    showFeed();
+    showFeed(me);
   });
 
-  // One listener handles every Like and Delete button
-  $("feed").addEventListener("click", (e) => {
-    const id = Number(e.target.dataset.id);
+  $("feed").addEventListener("click", async (e) => {
+    const id = e.target.dataset.id;
     if (!id) return;
-    let posts = getPosts();
 
-    if (e.target.dataset.action === "delete") {
-      posts = posts.filter((p) => p.id !== id);
-    } else {
-      const post = posts.find((p) => p.id === id);
-      post.likes = post.likes.includes(user) ? post.likes.filter((n) => n !== user) : [...post.likes, user];
-    }
-    write("petal_posts", posts);
-    showFeed();
+    if (e.target.dataset.action === "delete") await api("/posts/" + id, "DELETE");
+    if (e.target.dataset.action === "like") await api("/posts/" + id + "/like", "POST");
+    showFeed(me);
   });
 }
 
-// ---------- 7. Profile ----------
-if (page === "profile" && user) {
-  const users = read("petal_users");
-  const me = users.find((u) => u.username === user);
+async function showProfile() {
+  const me = (await api("/me")).data;
+  const posts = (await api("/posts")).data;
 
-  function showProfile() {
-    $("avatar").textContent = me.name[0].toUpperCase();
-    $("profileName").textContent = me.name;
-    $("profileUser").textContent = "@" + me.username;
-    $("profileBio").textContent = me.bio || "No bio yet.";
-    $("postCount").textContent = getPosts().filter((p) => p.author === user).length;
-    $("editName").value = me.name;
-    $("editBio").value = me.bio;
-  }
+  $("avatar").textContent = me.name[0].toUpperCase();
+  $("profileName").textContent = me.name;
+  $("profileUser").textContent = "@" + me.username;
+  $("profileBio").textContent = me.bio || "No bio yet.";
+  $("postCount").textContent = posts.filter((p) => p.author === me.username).length;
+  $("editName").value = me.name;
+  $("editBio").value = me.bio;
+}
+
+function startProfile() {
   showProfile();
 
-  $("editForm").addEventListener("submit", (e) => {
+  $("editForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    me.name = $("editName").value.trim();
-    me.bio = $("editBio").value.trim();
-    write("petal_users", users);
+    const result = await api("/me", "PUT", {
+      name: $("editName").value,
+      bio: $("editBio").value,
+    });
+
+    if (!result.ok) return message(result.data.detail);
     showProfile();
     message("Saved!");
   });
 }
 
-// ---------- 8. Settings: see, download, delete my data ----------
-function myData() {
-  return {
-    account: read("petal_users").find((u) => u.username === user),
-    posts: read("petal_posts").filter((p) => p.author === user),
-  };
-}
-
-if (page === "settings" && user) {
-  $("dataView").textContent = JSON.stringify(myData(), null, 2);
+async function startSettings() {
+  const result = await api("/me/data");
+  const text = JSON.stringify(result.data, null, 2);
+  $("dataView").textContent = text;
 
   $("downloadBtn").addEventListener("click", () => {
-    const file = new Blob([JSON.stringify(myData(), null, 2)], { type: "application/json" });
+    const file = new Blob([text], { type: "application/json" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(file);
     link.download = "my-petal-data.json";
     link.click();
   });
 
-  $("deleteBtn").addEventListener("click", () => {
+  $("deleteBtn").addEventListener("click", async () => {
     if (!confirm("Delete your account and all your posts? This cannot be undone.")) return;
-    write("petal_users", read("petal_users").filter((u) => u.username !== user));
-    write("petal_posts", read("petal_posts").filter((p) => p.author !== user));
-    sessionStorage.removeItem("petal_user");
+    await api("/me", "DELETE");
+    sessionStorage.removeItem("petal_token");
     location.href = "../index.html";
   });
 }
 
-// ---------- 9. Explore: writing prompts and people on this device ----------
 const prompts = [
   "The last movie that stayed in my head was...",
   "A book I think everyone should read is...",
@@ -223,14 +190,20 @@ function newPrompt() {
   $("promptLink").href = "feed.html?prompt=" + encodeURIComponent(text);
 }
 
-if (page === "explore" && user) {
+async function startExplore() {
   newPrompt();
   $("newPromptBtn").addEventListener("click", newPrompt);
 
-  $("members").innerHTML = read("petal_users").map((u) => `
+  const users = (await api("/users")).data;
+  $("members").innerHTML = users.map((u) => `
     <div class="post-head">
       <div class="avatar">${esc(u.name[0].toUpperCase())}</div>
       <div><strong>${esc(u.name)}</strong> <span class="small">@${esc(u.username)}</span><br>
       <span class="small">${esc(u.bio || "No bio yet.")}</span></div>
     </div>`).join("");
 }
+
+if (token && page === "feed") startFeed();
+if (token && page === "profile") startProfile();
+if (token && page === "settings") startSettings();
+if (token && page === "explore") startExplore();
